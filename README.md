@@ -297,6 +297,7 @@ Laravel Sail projects: the suite runs **inside the container** (`vendor/bin/sail
 | `--keep-going` | Continues after a phase fails (creates a `wip(phase-N)` commit; default: stop) |
 | `--max-cycles N` | Fix cycles per phase (default: 3) |
 | `--test-cmd "<cmd>"` | Project test command (gate 2) |
+| `--model "<model>\|select"` | Implementation model override (`select` opens an interactive menu for `opencode`/`agy`) |
 | `--verify-model "<model>"` | Verifier model override for gate 3 |
 | `--no-verify` | Disables gate 3 |
 | `--profile impl\|security` | `impl` (default) implements phases; `security` audits `SURFACE.md` (see below) |
@@ -307,6 +308,7 @@ Laravel Sail projects: the suite runs **inside the container** (`vendor/bin/sail
 |---|---|
 | `RALPH_TEST_CMD` | Test command (gate 2) |
 | `RALPH_VERIFY` | Gate 3: `always` (default) \| `auto` (saves tokens: only when gate 2's verdict isn't enough) \| `off` |
+| `RALPH_MODEL` | Implementation model (`--model` takes priority) |
 | `RALPH_VERIFY_MODEL` | Verifier model (claude default: `sonnet`) |
 | `RALPH_MAX_CYCLES` | Fix cycles per phase (default: 3) |
 | `RALPH_MAX_LIMIT_WAITS` | Consecutive usage-limit waits, per phase (default: 20) |

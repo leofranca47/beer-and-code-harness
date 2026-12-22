@@ -96,6 +96,7 @@
 # Variaveis de ambiente:
 #   RALPH_TEST_CMD           comando de teste (gate 2); --test-cmd tem prioridade
 #   RALPH_VERIFY             gate 3: always (default) | auto | off
+#   RALPH_MODEL              modelo de implementacao (--model tem prioridade)
 #   RALPH_VERIFY_MODEL       modelo do verificador (default: sonnet no claude)
 #   RALPH_MAX_CYCLES         ciclos de correcao por fase (default: 3)
 #   RALPH_MAX_LIMIT_WAITS    esperas consecutivas por limite, por fase (default: 20)
@@ -184,6 +185,7 @@ TEST_CMD_FLAG=""
 MAX_CYCLES="${RALPH_MAX_CYCLES:-3}"
 VERIFY_MODE="${RALPH_VERIFY:-always}"
 VERIFY_MODEL=""
+MODEL=""
 DASHBOARD=false
 PROFILE="${RALPH_PROFILE:-impl}"
 FULL=false
@@ -200,6 +202,13 @@ while [[ $# -gt 0 ]]; do
     --max-cycles=*) MAX_CYCLES="${1#*=}"; shift ;;
     --test-cmd)    TEST_CMD_FLAG="$2"; shift 2 ;;
     --test-cmd=*)  TEST_CMD_FLAG="${1#*=}"; shift ;;
+    --model)
+      if [[ $# -lt 2 ]]; then
+        echo "Erro: --model requer um valor (<nome> ou 'select')." >&2
+        exit 1
+      fi
+      MODEL="$2"; shift 2 ;;
+    --model=*)     MODEL="${1#*=}"; shift ;;
     --verify-model) VERIFY_MODEL="$2"; shift 2 ;;
     --verify-model=*) VERIFY_MODEL="${1#*=}"; shift ;;
     --keep-going)  KEEP_GOING=true; shift ;;
@@ -764,6 +773,86 @@ sec_build_hints() {
   return 0
 }
 
+select_model_interactive() {
+  if [[ "$ENGINE" != "opencode" && "$ENGINE" != "agy" ]]; then
+    fail "--model=select nao e suportado para o engine '$ENGINE': o CLI nao expoe listagem de modelos. Informe --model <nome> explicitamente."
+    return 1
+  fi
+
+  if [ ! -t 0 ]; then
+    fail "--model=select requer um terminal interativo (TTY). Informe --model <nome> explicitamente."
+    return 1
+  fi
+
+  local raw="" rc=0
+  local ids=() labels=()
+
+  if [[ "$ENGINE" == "opencode" ]]; then
+    raw=$(opencode models 2>&1) || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      fail "Falha ao listar modelos com 'opencode models' (exit $rc):"$'\n'"$raw"
+      return 1
+    fi
+    local line
+    while IFS= read -r line; do
+      line="${line#"${line%%[![:space:]]*}"}"
+      line="${line%"${line##*[![:space:]]}"}"
+      [ -z "$line" ] && continue
+      ids+=("$line")
+      labels+=("$line")
+    done <<< "$raw"
+  elif [[ "$ENGINE" == "agy" ]]; then
+    raw=$(agy models 2>&1) || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      fail "Falha ao listar modelos com 'agy models' (exit $rc):"$'\n'"$raw"
+      return 1
+    fi
+    local line id label
+    while IFS= read -r line; do
+      [ -z "$line" ] && continue
+      [[ "$line" == *$'\t'* ]] || continue
+      id="${line%%$'\t'*}"
+      label="${line#*$'\t'}"
+      id="${id#"${id%%[![:space:]]*}"}"
+      id="${id%"${id##*[![:space:]]}"}"
+      [ -z "$id" ] && continue
+      ids+=("$id")
+      if [ -n "$label" ] && [ "$label" != "$id" ]; then
+        labels+=("$id — $label")
+      else
+        labels+=("$id")
+      fi
+    done <<< "$raw"
+  fi
+
+  if [ "${#ids[@]}" -eq 0 ]; then
+    fail "Nenhum modelo retornado pelo engine '$ENGINE'. Informe --model <nome> explicitamente."
+    return 1
+  fi
+
+  echo "" >&2
+  echo "Modelos disponiveis para '$ENGINE':" >&2
+  local i
+  for i in "${!labels[@]}"; do
+    printf '  %2d) %s\n' "$((i + 1))" "${labels[$i]}" >&2
+  done
+
+  local choice=""
+  while true; do
+    printf 'Escolha o numero do modelo (1-%d): ' "${#ids[@]}" >&2
+    if ! IFS= read -r choice; then
+      fail "Entrada encerrada antes da selecao do modelo."
+      return 1
+    fi
+    if [[ "$choice" =~ ^[0-9]+$ ]] && [ "$choice" -ge 1 ] && [ "$choice" -le "${#ids[@]}" ]; then
+      MODEL="${ids[$((choice - 1))]}"
+      log "Modelo selecionado para '$ENGINE': $MODEL"
+      return 0
+    fi
+    echo "Opcao invalida: '$choice'. Digite um numero entre 1 e ${#ids[@]}." >&2
+  done
+}
+
 preflight_checks() {
   case "$PROFILE" in
     impl|security) ;;
@@ -809,6 +898,15 @@ preflight_checks() {
       exit 1
       ;;
   esac
+
+  if [ -z "$MODEL" ] && [ -n "${RALPH_MODEL:-}" ]; then
+    MODEL="$RALPH_MODEL"
+  fi
+  if [ "$MODEL" = "select" ]; then
+    select_model_interactive || exit 1
+  elif [ -n "$MODEL" ]; then
+    log "Modelo (impl): $MODEL"
+  fi
 
   # Verificacao e leitura + checklist: nao precisa do modelo de implementacao.
   # No codex, opencode e agy nao ha default seguro de modelo barato — so aplica se pedido.
@@ -1779,8 +1877,10 @@ run_engine() {
   export RALPH_PHASE_MAX_ATTEMPTS="$MAX_CYCLES"
 
   local model_args=()
-  if [[ "$mode" == "verify" || "$mode" == "sec-verify" ]] && [ -n "$VERIFY_MODEL" ]; then
-    model_args=(--model "$VERIFY_MODEL")
+  if [[ "$mode" == "verify" || "$mode" == "sec-verify" ]]; then
+    [ -n "$VERIFY_MODEL" ] && model_args=(--model "$VERIFY_MODEL")
+  elif [ -n "$MODEL" ]; then
+    model_args=(--model "$MODEL")
   fi
 
   while true; do
@@ -1792,7 +1892,7 @@ run_engine() {
       if [[ "$mode" == "verify" ]]; then
         codex exec --sandbox read-only "${model_args[@]}" - < "$prompt_file" 2>&1 | tee "$log_file" || rc=$?
       else
-        codex exec --sandbox danger-full-access - < "$prompt_file" 2>&1 | tee "$log_file" || rc=$?
+        codex exec --sandbox danger-full-access "${model_args[@]}" - < "$prompt_file" 2>&1 | tee "$log_file" || rc=$?
       fi
     elif [[ "$ENGINE" == "opencode" ]]; then
       # < /dev/null: garante que o CLI nao consome o stream de quem chamou.
@@ -1801,7 +1901,7 @@ run_engine() {
       else
         local quiet=0
         $DASHBOARD && quiet=1
-        if opencode run "$(cat "$prompt_file")" --auto --format json < /dev/null 2>&1 \
+        if opencode run "$(cat "$prompt_file")" --auto --format json "${model_args[@]}" < /dev/null 2>&1 \
              | tee "$log_file" \
              | stream_watch "$LIVE_STATE" "${RALPH_PHASE_NUM:-0}" "$quiet" "$CURRENT_PHASE_FILE"; then
           rc=0
@@ -1841,6 +1941,7 @@ run_engine() {
         local quiet=0
         $DASHBOARD && quiet=1
         if env -u CLAUDECODE claude --dangerously-skip-permissions \
+             "${model_args[@]}" \
              -p "$(cat "$prompt_file")" \
              --output-format stream-json --verbose < /dev/null 2>&1 \
              | tee "$log_file" \

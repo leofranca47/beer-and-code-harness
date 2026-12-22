@@ -72,6 +72,27 @@ model=""
 outfmt=""
 skip_perms=0
 
+if [ "${1:-}" = "models" ] && { [ "$name" = "opencode" ] || [ "$name" = "agy" ]; }; then
+  bump models_calls > /dev/null
+  case "$scenario" in
+    models-fail)
+      echo "Erro simulado ao listar modelos" >&2
+      exit 1
+      ;;
+    models-empty)
+      exit 0
+      ;;
+    *)
+      if [ "$name" = "opencode" ]; then
+        printf 'openai/gpt-5.6-luna\nminimax/MiniMax-M4\n'
+      else
+        printf 'Fetching available models...\ngemini-4-neon-high\tGemini Neon (High)\ngemini-helium-medium\tGemini Helium (Medium)\n'
+      fi
+      exit 0
+      ;;
+  esac
+fi
+
 if [ "$name" = "claude" ]; then
   # claude -p real le stdin quando nao e TTY: se o ralph nao redirecionar
   # < /dev/null, o mock engole o stream de quem chamou (ex: manifest do loop).
@@ -225,9 +246,12 @@ fi
 
 grep -q '^RALPH_VERIFY' <<< "$prompt" && verify=1
 
-# Grava o modelo pedido para a sessao verificadora (assert do teste de modelo).
+# Grava o modelo pedido para a sessao verificadora / implementacao (asserts).
 if [ "$verify" -eq 1 ] && [ -n "$model" ]; then
   echo "$model" > "$state/verify_model"
+elif [ "$verify" -eq 0 ] && [ -n "$model" ]; then
+  echo "$model" > "$state/impl_model"
+  echo "$model" >> "$state/impl_models_all"
 fi
 if [ "$name" = "agy" ]; then
   if [ "$verify" -eq 1 ]; then
@@ -529,13 +553,14 @@ run_ralph() {
     # -u RALPH_TEST_CMD / RALPH_MAX_CYCLES: o dev pode ter essas exportadas no
     # shell (ex: RALPH_TEST_CMD no .zshrc). Herda-las aqui sobrepoe a deteccao
     # por manifest e quebra os casos 13/16 com uma falha que nao existe no ralph.
-    env -u RALPH_TEST_CMD -u RALPH_MAX_CYCLES -u RALPH_MAX_LIMIT_WAITS \
+    env -u RALPH_TEST_CMD -u RALPH_MAX_CYCLES -u RALPH_MAX_LIMIT_WAITS -u RALPH_MODEL \
     PATH="$dir/bin:$PATH" \
     MOCK_STATE="$dir/state" \
     MOCK_SCENARIO="$scenario" \
     MOCK_TEST_CMD="$dir/test.sh" \
     RALPH_LIMIT_WAIT_DEFAULT=1 \
     RALPH_LIMIT_BUFFER=1 \
+    RALPH_MODEL="${CASE_MODEL:-}" \
     RALPH_VERIFY="${CASE_VERIFY:-}" \
     RALPH_VERIFY_MODEL="${CASE_VERIFY_MODEL:-}" \
     MOCK_SANDBOX_HEALTH="${CASE_SANDBOX_HEALTH:-ok}" \
@@ -2827,6 +2852,135 @@ if [ -x "$guard" ]; then
 else
   bad "sail-guard-agy.sh ausente ou sem permissao de execucao ($guard)"
 fi
+
+# Helper para rodar ralph.sh com PTY real (testa menus interativos como --model=select).
+run_ralph_pty() {
+  local dir="$1" scenario="$2" input="$3"; shift 3
+  local rc=0
+  (
+    cd "$dir/repo" || exit 1
+    env -u RALPH_TEST_CMD -u RALPH_MAX_CYCLES -u RALPH_MAX_LIMIT_WAITS -u RALPH_MODEL \
+    PATH="$dir/bin:$PATH" \
+    MOCK_STATE="$dir/state" \
+    MOCK_SCENARIO="$scenario" \
+    MOCK_TEST_CMD="$dir/test.sh" \
+    RALPH_LIMIT_WAIT_DEFAULT=1 \
+    RALPH_LIMIT_BUFFER=1 \
+    RALPH_MODEL="${CASE_MODEL:-}" \
+    RALPH_VERIFY="${CASE_VERIFY:-}" \
+    RALPH_VERIFY_MODEL="${CASE_VERIFY_MODEL:-}" \
+    MOCK_SANDBOX_HEALTH="${CASE_SANDBOX_HEALTH:-ok}" \
+      python3 -c '
+import os, pty, select, subprocess, sys
+input_data = sys.argv[1].encode()
+cmd = ["bash", sys.argv[2]] + sys.argv[3:]
+master, slave = pty.openpty()
+proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, close_fds=True)
+os.close(slave)
+sent = False
+out = bytearray()
+while True:
+    r, _, _ = select.select([master], [], [], 0.1)
+    if r:
+        try:
+            chunk = os.read(master, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        out.extend(chunk)
+        if not sent and b"Escolha o numero do modelo" in out:
+            os.write(master, input_data)
+            sent = True
+    elif proc.poll() is not None:
+        break
+os.close(master)
+sys.stdout.buffer.write(out)
+sys.exit(proc.wait())
+' "$input" "${CASE_RALPH:-$RALPH}" "$@" > "$dir/out.log" 2>&1
+  ) || rc=$?
+  echo "$rc"
+}
+
+# ---------------------------------------------------------------------------
+header "50. --model <nome> repassa modelo em impl sem afetar --verify-model"
+# ---------------------------------------------------------------------------
+for eng in codex claude opencode agy; do
+  d=$(new_case "model-$eng")
+  rc=$(run_ralph "$d" ok --engine "$eng" --model "impl-custom/$eng" --verify-model "verify-custom/$eng" --test-cmd "$d/test.sh")
+  assert_eq "$rc" "0" "$eng: exit 0"
+  assert_eq "$(cat "$d/state/impl_model" 2>/dev/null || echo "")" "impl-custom/$eng" "$eng: impl recebe --model"
+  assert_eq "$(cat "$d/state/verify_model" 2>/dev/null || echo "")" "verify-custom/$eng" "$eng: verify mantem --verify-model"
+done
+
+# ---------------------------------------------------------------------------
+header "51. RALPH_MODEL define modelo de impl e --model tem prioridade"
+# ---------------------------------------------------------------------------
+d=$(new_case model-env)
+rc=$(CASE_MODEL="env-model" run_ralph "$d" ok --engine agy --test-cmd "$d/test.sh")
+assert_eq "$rc" "0" "exit 0 com RALPH_MODEL"
+assert_eq "$(cat "$d/state/impl_model" 2>/dev/null || echo "")" "env-model" "RALPH_MODEL aplicado na impl"
+
+d2=$(new_case model-env-override)
+rc=$(CASE_MODEL="env-model" run_ralph "$d2" ok --engine agy --model "flag-model" --test-cmd "$d2/test.sh")
+assert_eq "$rc" "0" "exit 0 com override"
+assert_eq "$(cat "$d2/state/impl_model" 2>/dev/null || echo "")" "flag-model" "--model sobrepoe RALPH_MODEL"
+
+# ---------------------------------------------------------------------------
+header "52. --model=select sem TTY aborta no preflight"
+# ---------------------------------------------------------------------------
+d=$(new_case model-select-no-tty)
+rc=$(run_ralph "$d" ok --engine opencode --model=select --test-cmd "$d/test.sh" < /dev/null)
+assert_eq "$rc" "1" "exit 1 sem TTY"
+assert_contains "$d/out.log" "TTY" "mensagem cita TTY"
+assert_contains "$d/out.log" "--model <nome>" "instrui a passar --model <nome>"
+assert_eq "$(cat "$d/state/models_calls" 2>/dev/null || echo "0")" "0" "nao invoca models sem TTY"
+
+# ---------------------------------------------------------------------------
+header "53. --engine opencode --model=select em PTY escolhe e reutiliza modelo"
+# ---------------------------------------------------------------------------
+d=$(new_case model-select-opencode)
+rc=$(run_ralph_pty "$d" ok $'2\n' --engine opencode --model=select --test-cmd "$d/test.sh")
+assert_eq "$rc" "0" "opencode select exit 0"
+assert_contains "$d/out.log" "openai/gpt-5.6-luna" "exibe primeiro modelo"
+assert_contains "$d/out.log" "minimax/MiniMax-M4" "exibe segundo modelo"
+assert_eq "$(cat "$d/state/impl_model" 2>/dev/null || echo "")" "minimax/MiniMax-M4" "repassa modelo escolhido"
+assert_eq "$(cat "$d/state/models_calls" 2>/dev/null || echo "0")" "1" "pergunta apenas uma vez por execucao"
+assert_eq "$(wc -l < "$d/state/impl_models_all" | tr -d ' ')" "2" "reutiliza modelo nas 2 fases"
+
+# ---------------------------------------------------------------------------
+header "54. --engine agy --model=select em PTY ignora cabecalho e extrai ID"
+# ---------------------------------------------------------------------------
+d=$(new_case model-select-agy)
+rc=$(run_ralph_pty "$d" ok $'1\n' --engine agy --model=select --test-cmd "$d/test.sh")
+assert_eq "$rc" "0" "agy select exit 0"
+assert_contains "$d/out.log" "Gemini Neon (High)" "exibe label amigavel"
+assert_not_contains "$d/out.log" "1) Fetching available models" "ignora linha informativa do agy"
+assert_eq "$(cat "$d/state/impl_model" 2>/dev/null || echo "")" "gemini-4-neon-high" "envia apenas o ID antes de tab"
+assert_eq "$(cat "$d/state/models_calls" 2>/dev/null || echo "0")" "1" "pergunta apenas uma vez por execucao"
+
+# ---------------------------------------------------------------------------
+header "55. --engine claude e codex com --model=select abortam com aviso claro"
+# ---------------------------------------------------------------------------
+for eng in claude codex; do
+  d=$(new_case "model-select-$eng")
+  rc=$(run_ralph_pty "$d" ok "" --engine "$eng" --model=select --test-cmd "$d/test.sh")
+  assert_eq "$rc" "1" "$eng: exit 1 com --model=select"
+  assert_contains "$d/out.log" "nao e suportado para o engine '$eng'" "$eng: mensagem clara"
+done
+
+# ---------------------------------------------------------------------------
+header "56. --model=select aborta quando CLI models falha ou vem vazio"
+# ---------------------------------------------------------------------------
+d=$(new_case model-select-fail)
+rc=$(run_ralph_pty "$d" models-fail "" --engine opencode --model=select --test-cmd "$d/test.sh")
+assert_eq "$rc" "1" "exit 1 quando models falha"
+assert_contains "$d/out.log" "Falha ao listar modelos" "reporta falha ao listar"
+
+d2=$(new_case model-select-empty)
+rc=$(run_ralph_pty "$d2" models-empty "" --engine agy --model=select --test-cmd "$d2/test.sh")
+assert_eq "$rc" "1" "exit 1 quando models retorna vazio"
+assert_contains "$d2/out.log" "Nenhum modelo retornado" "reporta lista vazia"
 
 # ---------------------------------------------------------------------------
 echo ""

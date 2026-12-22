@@ -293,6 +293,7 @@ Projeto Laravel Sail: a suite roda **dentro do container** (`vendor/bin/sail tes
 | `--keep-going` | Continua após fase falhar (cria commit `wip(phase-N)`; default: para) |
 | `--max-cycles N` | Ciclos de correção por fase (default: 3) |
 | `--test-cmd "<cmd>"` | Comando de teste do projeto (gate 2) |
+| `--model "<model>\|select"` | Sobrescreve o modelo de implementação (`select` abre menu interativo para `opencode`/`agy`) |
 | `--verify-model "<model>"` | Sobrescreve o modelo do verificador no gate 3 |
 | `--no-verify` | Desliga o gate 3 |
 | `--profile impl\|security` | `impl` (default) implementa fases; `security` audita o `SURFACE.md` (ver abaixo) |
@@ -303,6 +304,7 @@ Projeto Laravel Sail: a suite roda **dentro do container** (`vendor/bin/sail tes
 |---|---|
 | `RALPH_TEST_CMD` | Comando de teste (gate 2) |
 | `RALPH_VERIFY` | Gate 3: `always` (default) \| `auto` (economiza: só quando o gate 2 não basta) \| `off` |
+| `RALPH_MODEL` | Modelo de implementação (`--model` tem prioridade) |
 | `RALPH_VERIFY_MODEL` | Modelo do verificador (default no claude: `sonnet`) |
 | `RALPH_MAX_CYCLES` | Ciclos de correção por fase (default: 3) |
 | `RALPH_MAX_LIMIT_WAITS` | Esperas consecutivas por limite de uso, por fase (default: 20) |
