@@ -1897,7 +1897,9 @@ run_engine() {
     elif [[ "$ENGINE" == "opencode" ]]; then
       # < /dev/null: garante que o CLI nao consome o stream de quem chamou.
       if [[ "$mode" == "verify" ]]; then
-        opencode run "$(cat "$prompt_file")" --pure "${model_args[@]}" < /dev/null 2>&1 | tee "$log_file" || rc=$?
+        # --agent plan: agente read-only do opencode (nao escreve/edita) — e o
+        # substituto do antigo --pure, que o opencode v2 nao suporta mais.
+        opencode run "$(cat "$prompt_file")" --agent plan --auto "${model_args[@]}" < /dev/null 2>&1 | tee "$log_file" || rc=$?
       else
         local quiet=0
         $DASHBOARD && quiet=1
